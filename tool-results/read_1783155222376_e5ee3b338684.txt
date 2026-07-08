@@ -1,0 +1,1389 @@
+     1→// =============================================================================
+     2→// Database Service for Roulette AI - Persistent Storage & Learning
+     3→// =============================================================================
+     4→// This service provides:
+     5→// 1. Persistent spin/prediction storage (survives restarts)
+     6→// 2. Pattern memory persistence (learned weights survive)
+     7→// 3. Miss pattern analysis (WHY misses happen, HOW to prevent them)
+     8→// 4. System performance tracking (which system works best when)
+     9→// 5. Cross-session learning (new sessions benefit from past data)
+    10→// =============================================================================
+    11→
+    12→import { db } from '@/lib/db';
+    13→
+    14→// =============================================================================
+    15→// Types
+    16→// =============================================================================
+    17→
+    18→export interface MissPatternInfo {
+    19→  patternKey: string;
+    20→  actualDozen: number;
+    21→  predictedDozens: number[];
+    22→  contextSnapshot: {
+    23→    entropy: number;
+    24→    gapStatus: string;
+    25→    streakStatus: string;
+    26→    patternType: string;
+    27→  };
+    28→  spinSequence: number[];
+    29→  missType: string;
+    30→  severity: number;
+    31→  occurrenceCount: number;
+    32→}
+    33→
+    34→export interface LearningInsight {
+    35→  totalPatterns: number;
+    36→  totalMissPatterns: number;
+    37→  topMissPatterns: MissPatternInfo[];
+    38→  preventionRules: PreventionRule[];
+    39→  confidenceAdjustment: number;
+    40→  dozenBlacklist: number[]; // dozens to AVOID in current context
+    41→  dozenBoost: number[]; // dozens to BOOST in current context
+    42→}
+    43→
+    44→export interface PreventionRule {
+    45→  condition: string;
+    46→  action: string;
+    47→  confidence: number;
+    48→  source: string;
+    49→}
+    50→
+    51→// =============================================================================
+    52→// Spin Storage
+    53→// =============================================================================
+    54→
+    55→export async function saveSpin(number: number, dozen: number, sessionId: string): Promise<string> {
+    56→  const spin = await db.spin.create({
+    57→    data: { number, dozen, sessionId },
+    58→  });
+    59→  return spin.id;
+    60→}
+    61→
+    62→export async function getRecentSpins(limit: number = 100): Promise<{ number: number; dozen: number; createdAt: Date }[]> {
+    63→  const spins = await db.spin.findMany({
+    64→    orderBy: { createdAt: 'desc' },
+    65→    take: limit || undefined, // 0 or undefined = no limit (all spins)
+    66→  });
+    67→  return spins.map(s => ({ number: s.number, dozen: s.dozen, createdAt: s.createdAt }));
+    68→}
+    69→
+    70→/** Get all spins belonging to a SPECIFIC session (filtered by sessionId). */
+    71→export async function getSpinsBySession(sessionId: string): Promise<{ number: number; dozen: number; createdAt: Date; sessionId: string }[]> {
+    72→  const spins = await db.spin.findMany({
+    73→    where: { sessionId },
+    74→    orderBy: { createdAt: 'asc' },
+    75→  });
+    76→  return spins.map(s => ({ number: s.number, dozen: s.dozen, createdAt: s.createdAt, sessionId: s.sessionId }));
+    77→}
+    78→
+    79→/** Delete the serialized engine state so the engine starts fresh on next load. */
+    80→export async function clearEngineState(): Promise<void> {
+    81→  try {
+    82→    await db.engineState.deleteMany({});
+    83→  } catch { /* ignore */ }
+    84→}
+    85→
+    86→/** Get ALL spins from the database (no limit) - used for full training */
+    87→export async function getAllSpins(): Promise<{ number: number; dozen: number; createdAt: Date }[]> {
+    88→  const spins = await db.spin.findMany({
+    89→    orderBy: { createdAt: 'desc' },
+    90→  });
+    91→  return spins.map(s => ({ number: s.number, dozen: s.dozen, createdAt: s.createdAt }));
+    92→}
+    93→
+    94→export async function getTotalSpinCount(): Promise<number> {
+    95→  return db.spin.count();
+    96→}
+    97→
+    98→// =============================================================================
+    99→// Prediction Storage & Verification
+   100→// =============================================================================
+   101→
+   102→export async function savePrediction(
+   103→  triggerSpinId: string,
+   104→  predictedDozens: number[],
+   105→  patternType: string,
+   106→  confidence: number,
+   107→  source: string,
+   108→  systemLabel: string,
+   109→): Promise<string> {
+   110→  const prediction = await db.prediction.create({
+   111→    data: {
+   112→      spinId: triggerSpinId,
+   113→      predictedDozens: JSON.stringify(predictedDozens),
+   114→      patternType,
+   115→      confidence,
+   116→      source,
+   117→      systemLabel,
+   118→    },
+   119→  });
+   120→  return prediction.id;
+   121→}
+   122→
+   123→/** Verify the last unverified prediction for a system with a new spin */
+   124→export async function verifyPendingPredictions(
+   125→  verifyingSpinId: string,
+   126→  actualDozen: number
+   127→): Promise<{ predictionId: string; wasWin: boolean; patternType: string; predictedDozens: number[]; source: string; systemLabel: string; confidence: number }[]> {
+   128→  // Find all pending (unverified) predictions
+   129→  const pending = await db.prediction.findMany({
+   130→    where: { wasWin: null },
+   131→    orderBy: { createdAt: 'asc' },
+   132→  });
+   133→
+   134→  const results: { predictionId: string; wasWin: boolean; patternType: string; predictedDozens: number[]; source: string; systemLabel: string; confidence: number }[] = [];
+   135→
+   136→  for (const pred of pending) {
+   137→    const predictedDozens: number[] = JSON.parse(pred.predictedDozens);
+   138→    const wasWin = predictedDozens.includes(actualDozen);
+   139→
+   140→    await db.prediction.update({
+   141→      where: { id: pred.id },
+   142→      data: {
+   143→        wasWin,
+   144→        verifiedAt: new Date(),
+   145→        verifiedBySpinId: verifyingSpinId,
+   146→      },
+   147→    });
+   148→
+   149→    results.push({
+   150→      predictionId: pred.id,
+   151→      wasWin,
+   152→      patternType: pred.patternType,
+   153→      predictedDozens,
+   154→      source: pred.source,
+   155→      systemLabel: pred.systemLabel,
+   156→      confidence: pred.confidence,
+   157→    });
+   158→  }
+   159→
+   160→  return results;
+   161→}
+   162→
+   163→// =============================================================================
+   164→// Pattern Memory Persistence
+   165→// =============================================================================
+   166→
+   167→export interface PatternMemoryData {
+   168→  patternKey: string;
+   169→  predictedDozens: number[];
+   170→  hitCount: number;
+   171→  missCount: number;
+   172→  weight: number;
+   173→  emaWeight: number;
+   174→  bayesianPrior: number;
+   175→  bayesianPosterior: number;
+   176→}
+   177→
+   178→export async function savePatternMemory(data: PatternMemoryData): Promise<void> {
+   179→  await db.patternMemory.upsert({
+   180→    where: { patternKey: data.patternKey },
+   181→    update: {
+   182→      predictedDozens: JSON.stringify(data.predictedDozens),
+   183→      hitCount: data.hitCount,
+   184→      missCount: data.missCount,
+   185→      weight: data.weight,
+   186→      emaWeight: data.emaWeight,
+   187→      bayesianPrior: data.bayesianPrior,
+   188→      bayesianPosterior: data.bayesianPosterior,
+   189→      lastSeenAt: new Date(),
+   190→    },
+   191→    create: {
+   192→      patternKey: data.patternKey,
+   193→      predictedDozens: JSON.stringify(data.predictedDozens),
+   194→      hitCount: data.hitCount,
+   195→      missCount: data.missCount,
+   196→      weight: data.weight,
+   197→      emaWeight: data.emaWeight,
+   198→      bayesianPrior: data.bayesianPrior,
+   199→      bayesianPosterior: data.bayesianPosterior,
+   200→    },
+   201→  });
+   202→}
+   203→
+   204→export async function loadAllPatternMemory(): Promise<PatternMemoryData[]> {
+   205→  const records = await db.patternMemory.findMany();
+   206→  return records.map(r => ({
+   207→    patternKey: r.patternKey,
+   208→    predictedDozens: JSON.parse(r.predictedDozens),
+   209→    hitCount: r.hitCount,
+   210→    missCount: r.missCount,
+   211→    weight: r.weight,
+   212→    emaWeight: r.emaWeight,
+   213→    bayesianPrior: r.bayesianPrior,
+   214→    bayesianPosterior: r.bayesianPosterior,
+   215→  }));
+   216→}
+   217→
+   218→export async function getPatternWeight(patternKey: string): Promise<number | null> {
+   219→  const record = await db.patternMemory.findUnique({ where: { patternKey } });
+   220→  return record ? record.emaWeight : null;
+   221→}
+   222→
+   223→// =============================================================================
+   224→// Miss Pattern Tracking & Prevention — THE KEY SYSTEM
+   225→// =============================================================================
+   226→
+   227→/**
+   228→ * Record a miss pattern — WHAT went wrong, WHEN, and in what CONTEXT
+   229→ * This is the foundation for preventing future misses
+   230→ */
+   231→export async function recordMissPattern(
+   232→  patternKey: string,
+   233→  actualDozen: number,
+   234→  predictedDozens: number[],
+   235→  contextSnapshot: {
+   236→    entropy: number;
+   237→    gapStatus: string;
+   238→    streakStatus: string;
+   239→    patternType: string;
+   240→  },
+   241→  spinSequence: number[],
+   242→  missType: string,
+   243→  severity: number
+   244→): Promise<void> {
+   245→  // FIXED: Auto-create pattern_memory entry if missing (was silently returning)
+   246→  let patternMemory = await db.patternMemory.findUnique({ where: { patternKey } });
+   247→  if (!patternMemory) {
+   248→    patternMemory = await db.patternMemory.create({
+   249→      data: {
+   250→        patternKey,
+   251→        predictedDozens: JSON.stringify(predictedDozens),
+   252→        hitCount: 0,
+   253→        missCount: 1,
+   254→        weight: 0.5,
+   255→        emaWeight: 0.5,
+   256→        bayesianPrior: 0.5,
+   257→        bayesianPosterior: 0.5,
+   258→      },
+   259→    });
+   260→  }
+   261→
+   262→  // Check if this exact miss pattern already exists
+   263→  const existingMiss = await db.missPattern.findFirst({
+   264→    where: {
+   265→      patternMemoryId: patternMemory.id,
+   266→      actualDozen,
+   267→      predictedDozens: JSON.stringify(predictedDozens),
+   268→      missType,
+   269→    },
+   270→  });
+   271→
+   272→  if (existingMiss) {
+   273→    // Update occurrence count and severity
+   274→    await db.missPattern.update({
+   275→      where: { id: existingMiss.id },
+   276→      data: {
+   277→        occurrenceCount: { increment: 1 },
+   278→        severity: Math.max(existingMiss.severity, severity),
+   279→        lastOccurredAt: new Date(),
+   280→        contextSnapshot: JSON.stringify(contextSnapshot),
+   281→        spinSequence: JSON.stringify(spinSequence),
+   282→      },
+   283→    });
+   284→  } else {
+   285→    // Create new miss pattern
+   286→    await db.missPattern.create({
+   287→      data: {
+   288→        patternMemoryId: patternMemory.id,
+   289→        actualDozen,
+   290→        predictedDozens: JSON.stringify(predictedDozens),
+   291→        contextSnapshot: JSON.stringify(contextSnapshot),
+   292→        spinSequence: JSON.stringify(spinSequence),
+   293→        missType,
+   294→        severity,
+   295→      },
+   296→    });
+   297→  }
+   298→}
+   299→
+   300→/**
+   301→ * Get all miss patterns for a specific pattern key
+   302→ */
+   303→export async function getMissPatternsForPattern(patternKey: string): Promise<MissPatternInfo[]> {
+   304→  const patternMemory = await db.patternMemory.findUnique({
+   305→    where: { patternKey },
+   306→    include: { missPatterns: true },
+   307→  });
+   308→
+   309→  if (!patternMemory) return [];
+   310→
+   311→  return patternMemory.missPatterns.map(mp => ({
+   312→    patternKey,
+   313→    actualDozen: mp.actualDozen,
+   314→    predictedDozens: JSON.parse(mp.predictedDozens),
+   315→    contextSnapshot: JSON.parse(mp.contextSnapshot),
+   316→    spinSequence: JSON.parse(mp.spinSequence),
+   317→    missType: mp.missType,
+   318→    severity: mp.severity,
+   319→    occurrenceCount: mp.occurrenceCount,
+   320→  }));
+   321→}
+   322→
+   323→/**
+   324→ * Get the top miss patterns across ALL patterns — most frequent mistakes
+   325→ */
+   326→export async function getTopMissPatterns(limit: number = 20): Promise<MissPatternInfo[]> {
+   327→  const missPatterns = await db.missPattern.findMany({
+   328→    orderBy: [{ occurrenceCount: 'desc' }, { severity: 'desc' }],
+   329→    take: limit,
+   330→    include: { patternMemory: true },
+   331→  });
+   332→
+   333→  return missPatterns.map(mp => ({
+   334→    patternKey: mp.patternMemory.patternKey,
+   335→    actualDozen: mp.actualDozen,
+   336→    predictedDozens: JSON.parse(mp.predictedDozens),
+   337→    contextSnapshot: JSON.parse(mp.contextSnapshot),
+   338→    spinSequence: JSON.parse(mp.spinSequence),
+   339→    missType: mp.missType,
+   340→    severity: mp.severity,
+   341→    occurrenceCount: mp.occurrenceCount,
+   342→  }));
+   343→}
+   344→
+   345→/**
+   346→ * Generate learning insights — the brain of the prevention system
+   347→ * Analyzes past misses and generates rules to prevent future ones
+   348→ */
+   349→export async function generateLearningInsights(
+   350→  currentContext: {
+   351→    patternType: string;
+   352→    entropy: number;
+   353→    gapStatus: string;
+   354→    streakStatus: string;
+   355→    recentSequence: number[];
+   356→  }
+   357→): Promise<LearningInsight> {
+   358→  // Get all pattern memory entries
+   359→  const allPatterns = await db.patternMemory.findMany({
+   360→    include: { missPatterns: true },
+   361→  });
+   362→
+   363→  const totalPatterns = allPatterns.length;
+   364→  let totalMissPatterns = 0;
+   365→  const topMissPatterns: MissPatternInfo[] = [];
+   366→  const preventionRules: PreventionRule[] = [];
+   367→  const dozenMissCounts: Record<number, number> = { 1: 0, 2: 0, 3: 0 };
+   368→  const dozenHitCounts: Record<number, number> = { 1: 0, 2: 0, 3: 0 };
+   369→
+   370→  // Analyze each pattern
+   371→  for (const pm of allPatterns) {
+   372→    totalMissPatterns += pm.missPatterns.length;
+   373→
+   374→    for (const mp of pm.missPatterns) {
+   375→      // Track which dozens are most frequently MISSED (actual but not predicted)
+   376→      dozenMissCounts[mp.actualDozen] = (dozenMissCounts[mp.actualDozen] || 0) + mp.occurrenceCount;
+   377→
+   378→      // Track which dozens are most frequently HIT (predicted correctly)
+   379→      const predictedDozens: number[] = JSON.parse(pm.predictedDozens);
+   380→      if (predictedDozens.includes(mp.actualDozen)) {
+   381→        dozenHitCounts[mp.actualDozen] = (dozenHitCounts[mp.actualDozen] || 0) + mp.occurrenceCount;
+   382→      }
+   383→
+   384→      // FIXED: Lower thresholds — include if occurrence_count >= 1 or severity >= 0.4
+   385→      if (mp.occurrenceCount >= 1 || mp.severity >= 0.4) {
+   386→        topMissPatterns.push({
+   387→          patternKey: pm.patternKey,
+   388→          actualDozen: mp.actualDozen,
+   389→          predictedDozens: JSON.parse(mp.predictedDozens),
+   390→          contextSnapshot: JSON.parse(mp.contextSnapshot),
+   391→          spinSequence: JSON.parse(mp.spinSequence),
+   392→          missType: mp.missType,
+   393→          severity: mp.severity,
+   394→          occurrenceCount: mp.occurrenceCount,
+   395→        });
+   396→      }
+   397→
+   398→      // Check if current context matches this miss pattern's context
+   399→      const context = JSON.parse(mp.contextSnapshot) as { entropy: number; gapStatus: string; streakStatus: string; patternType: string };
+   400→      const contextSimilarity = computeContextSimilarity(currentContext, context);
+   401→
+   402→      // FIXED: Lower thresholds — similarity > 0.25 (was 0.5), count >= 1 (was 2)
+   403→      if (contextSimilarity > 0.25 && mp.occurrenceCount >= 1) {
+   404→        // Generate a prevention rule
+   405→        const predictedDozensArr: number[] = JSON.parse(mp.predictedDozens);
+   406→        const wrongDozens = predictedDozensArr; // these were wrong
+   407→        const rightDozen = mp.actualDozen; // this was the actual
+   408→
+   409→        preventionRules.push({
+   410→          condition: `Pattern ${pm.patternKey} in ${context.patternType}/${context.gapStatus} context`,
+   411→          action: `AVOID dozens ${wrongDozens.join(',')} — historically misses to D${rightDozen} (${mp.occurrenceCount}x)`,
+   412→          confidence: Math.min(0.95, contextSimilarity * (0.5 + mp.occurrenceCount * 0.1)),
+   413→          source: mp.missType,
+   414→        });
+   415→      }
+   416→    }
+   417→
+   418→    // Sort and limit top miss patterns
+   419→    topMissPatterns.sort((a, b) => b.occurrenceCount - a.occurrenceCount);
+   420→  }
+   421→
+   422→  // Compute dozen blacklist and boost lists
+   423→  const dozenBlacklist: number[] = [];
+   424→  const dozenBoost: number[] = [];
+   425→
+   426→  for (const d of [1, 2, 3]) {
+   427→    const missRate = dozenMissCounts[d] / Math.max(1, dozenMissCounts[d] + dozenHitCounts[d]);
+   428→    // FIXED: Lower thresholds for blacklist/boost
+   429→    if (missRate > 0.45 && dozenMissCounts[d] >= 2) {
+   430→      dozenBlacklist.push(d); // this dozen is frequently where we MISS
+   431→    }
+   432→    if (missRate < 0.35 && dozenHitCounts[d] >= 2) {
+   433→      dozenBoost.push(d); // this dozen is frequently where we HIT correctly
+   434→    }
+   435→  }
+   436→
+   437→  // Compute global confidence adjustment based on recent performance
+   438→  const recentPredictions = await db.prediction.findMany({
+   439→    where: { wasWin: { not: null } },
+   440→    orderBy: { createdAt: 'desc' },
+   441→    take: 20,
+   442→  });
+   443→
+   444→  let confidenceAdjustment = 0;
+   445→  if (recentPredictions.length >= 5) {
+   446→    const recentWinRate = recentPredictions.filter(p => p.wasWin === true).length / recentPredictions.length;
+   447→    if (recentWinRate < 0.4) confidenceAdjustment = -0.15; // losing — be more conservative
+   448→    else if (recentWinRate > 0.7) confidenceAdjustment = 0.1; // winning — can be slightly more confident
+   449→  }
+   450→
+   451→  return {
+   452→    totalPatterns,
+   453→    totalMissPatterns,
+   454→    topMissPatterns: topMissPatterns.slice(0, 10),
+   455→    preventionRules: preventionRules.slice(0, 10),
+   456→    confidenceAdjustment,
+   457→    dozenBlacklist,
+   458→    dozenBoost,
+   459→  };
+   460→}
+   461→
+   462→/**
+   463→ * Compute similarity between two contexts (0 to 1)
+   464→ */
+   465→function computeContextSimilarity(
+   466→  current: { patternType: string; entropy: number; gapStatus: string; streakStatus: string; recentSequence: number[] },
+   467→  historical: { entropy: number; gapStatus: string; streakStatus: string; patternType: string }
+   468→): number {
+   469→  let score = 0;
+   470→
+   471→  // Pattern type match
+   472→  if (current.patternType === historical.patternType) score += 0.3;
+   473→
+   474→  // Gap status match
+   475→  if (current.gapStatus === historical.gapStatus) score += 0.25;
+   476→
+   477→  // Streak status match
+   478→  if (current.streakStatus === historical.streakStatus) score += 0.2;
+   479→
+   480→  // Entropy similarity (within 0.3)
+   481→  if (Math.abs(current.entropy - historical.entropy) < 0.3) score += 0.25;
+   482→
+   483→  return score;
+   484→}
+   485→
+   486→// =============================================================================
+   487→// System Performance Tracking
+   488→// =============================================================================
+   489→
+   490→export async function recordSystemPerformance(
+   491→  systemName: string,
+   492→  contextKey: string,
+   493→  win: boolean
+   494→): Promise<void> {
+   495→  const existing = await db.systemPerformance.findUnique({
+   496→    where: { systemName_contextKey: { systemName, contextKey } },
+   497→  });
+   498→
+   499→  if (existing) {
+   500→    const newTotal = existing.total + 1;
+   501→    const newWins = existing.wins + (win ? 1 : 0);
+   502→    const actualRate = newWins / newTotal;
+   503→    const emaAlpha = 0.1;
+   504→    const newEma = emaAlpha * actualRate + (1 - emaAlpha) * existing.emaWinRate;
+   505→
+   506→    await db.systemPerformance.update({
+   507→      where: { id: existing.id },
+   508→      data: {
+   509→        wins: newWins,
+   510→        total: newTotal,
+   511→        emaWinRate: newEma,
+   512→      },
+   513→    });
+   514→  } else {
+   515→    await db.systemPerformance.create({
+   516→      data: {
+   517→        systemName,
+   518→        contextKey,
+   519→        wins: win ? 1 : 0,
+   520→        total: 1,
+   521→        emaWinRate: win ? 0.55 : 0.45, // slight starting bias
+   522→      },
+   523→    });
+   524→  }
+   525→}
+   526→
+   527→export async function getBestSystemForContext(contextKey: string): Promise<string> {
+   528→  const records = await db.systemPerformance.findMany({
+   529→    where: { contextKey, total: { gte: 3 } },
+   530→    orderBy: { emaWinRate: 'desc' },
+   531→    take: 1,
+   532→  });
+   533→
+   534→  if (records.length > 0 && records[0].emaWinRate > 0.5) {
+   535→    return records[0].systemName;
+   536→  }
+   537→
+   538→  // Fall back to global best
+   539→  const globalBest = await db.systemPerformance.findMany({
+   540→    where: { total: { gte: 5 } },
+   541→    orderBy: { emaWinRate: 'desc' },
+   542→    take: 1,
+   543→  });
+   544→
+   545→  return globalBest.length > 0 ? globalBest[0].systemName : 'combined';
+   546→}
+   547→
+   548→// =============================================================================
+   549→// Global Stats
+   550→// =============================================================================
+   551→
+   552→export async function updateGlobalStat(key: string, value: string): Promise<void> {
+   553→  await db.globalStats.upsert({
+   554→    where: { key },
+   555→    update: { value },
+   556→    create: { key, value },
+   557→  });
+   558→}
+   559→
+   560→export async function getGlobalStat(key: string): Promise<string | null> {
+   561→  const stat = await db.globalStats.findUnique({ where: { key } });
+   562→  return stat?.value ?? null;
+   563→}
+   564→
+   565→// =============================================================================
+   566→// Bulk Save: Save all engine pattern memory to DB (for persistence)
+   567→// =============================================================================
+   568→
+   569→export interface PatternMemoryEntry {
+   570→  patternKey: string;
+   571→  predictedDozens: number[];
+   572→  hitCount: number;
+   573→  missCount: number;
+   574→  weight: number;
+   575→  emaWeight: number;
+   576→  bayesianPrior: number;
+   577→  bayesianPosterior: number;
+   578→}
+   579→
+   580→export async function bulkSavePatternMemory(entries: PatternMemoryEntry[]): Promise<void> {
+   581→  // LIMIT: Only save the most important patterns to prevent DB overload.
+   582→  // Sort by total observations (hitCount + missCount) and keep top 10 entries.
+   583→  // This prevents hundreds of sequential INSERT operations from killing the server.
+   584→  const MAX_ENTRIES = 50;
+   585→  
+   586→  const sorted = [...entries].sort((a, b) => 
+   587→    (b.hitCount + b.missCount) - (a.hitCount + a.missCount)
+   588→  );
+   589→  const toSave = sorted.slice(0, MAX_ENTRIES);
+   590→  
+   591→  for (const entry of toSave) {
+   592→    try {
+   593→      await savePatternMemory(entry);
+   594→    } catch {
+   595→      // Skip failed saves to prevent cascade failures
+   596→    }
+   597→  }
+   598→}
+   599→
+   600→// =============================================================================
+   601→// Get persistent stats for UI
+   602→// =============================================================================
+   603→
+   604→export async function getPersistentStats(): Promise<{
+   605→  totalSpins: number;
+   606→  totalPredictions: number;
+   607→  totalWins: number;
+   608→  totalMisses: number;
+   609→  globalWinRate: number;
+   610→  totalPatternsLearned: number;
+   611→  totalMissPatterns: number;
+   612→  bestSystem: string;
+   613→  recentWinRate: number;
+   614→}> {
+   615→  const totalSpins = await db.spin.count();
+   616→  const totalPredictions = await db.prediction.count({ where: { wasWin: { not: null } } });
+   617→  const totalWins = await db.prediction.count({ where: { wasWin: true } });
+   618→  const totalMisses = await db.prediction.count({ where: { wasWin: false } });
+   619→  const globalWinRate = totalPredictions > 0 ? totalWins / totalPredictions : 0;
+   620→  const totalPatternsLearned = await db.patternMemory.count();
+   621→  const totalMissPatterns = await db.missPattern.count();
+   622→
+   623→  // Recent win rate (last 20 verified predictions)
+   624→  const recentPreds = await db.prediction.findMany({
+   625→    where: { wasWin: { not: null } },
+   626→    orderBy: { createdAt: 'desc' },
+   627→    take: 20,
+   628→  });
+   629→  const recentWins = recentPreds.filter(p => p.wasWin === true).length;
+   630→  const recentWinRate = recentPreds.length > 0 ? recentWins / recentPreds.length : 0;
+   631→
+   632→  // Best system
+   633→  const bestSystem = await getBestSystemForContext('global');
+   634→
+   635→  return {
+   636→    totalSpins,
+   637→    totalPredictions,
+   638→    totalWins,
+   639→    totalMisses,
+   640→    globalWinRate,
+   641→    totalPatternsLearned,
+   642→    totalMissPatterns,
+   643→    bestSystem,
+   644→    recentWinRate,
+   645→  };
+   646→}
+   647→
+   648→// =============================================================================
+   649→// Tables Availability — SQLite/Prisma is ALWAYS available
+   650→// =============================================================================
+   651→// (Mirrors the Supabase service API so the route layer is DB-agnostic.)
+   652→
+   653→let tablesAvailableCache = true;
+   654→
+   655→export async function areTablesAvailable(): Promise<boolean> {
+   656→  // With Prisma + SQLite the schema is always in sync (db:push), so tables
+   657→  // are always available. We keep a tiny cache to avoid repeated checks.
+   658→  return tablesAvailable;
+   659→}
+   660→
+   661→export function resetTablesCache(): void {
+   662→  tablesAvailableCache = true;
+   663→}
+   664→
+   665→const tablesAvailable = true;
+   666→
+   667→// =============================================================================
+   668→// Settings — Key/Value store (mirrors Supabase signature)
+   669→// =============================================================================
+   670→
+   671→export async function getSetting(key: string): Promise<{ data: string | null; error: string | null }> {
+   672→  try {
+   673→    const row = await db.settings.findUnique({ where: { key } });
+   674→    if (!row) return { data: null, error: 'Not found' };
+   675→    return { data: row.value, error: null };
+   676→  } catch (err) {
+   677→    return { data: null, error: String(err) };
+   678→  }
+   679→}
+   680→
+   681→export async function setSetting(key: string, value: string): Promise<void> {
+   682→  try {
+   683→    await db.settings.upsert({
+   684→      where: { key },
+   685→      update: { value },
+   686→      create: { key, value },
+   687→    });
+   688→  } catch (error) {
+   689→    console.error('[db-service] setSetting error:', key, error);
+   690→  }
+   691→}
+   692→
+   693→// =============================================================================
+   694→// Prediction History — Persistent WIN/MISS log (mirrors Supabase signature)
+   695→// =============================================================================
+   696→
+   697→export interface PredictionHistoryEntry {
+   698→  uniqueId: number;
+   699→  result: string;
+   700→  triggerNumber: number;
+   701→  totalNumber: number;
+   702→  isWin: boolean;
+   703→  explanation: string;
+   704→  system1Result: string;
+   705→  system2Result: string;
+   706→  system3Result: string;
+   707→  combinedResult: string;
+   708→  patternType: string;
+   709→  system1Win?: boolean;
+   710→  system2Win?: boolean;
+   711→  system3Win?: boolean;
+   712→  combinedWin?: boolean;
+   713→  predictedDozens: number[];
+   714→  actualDozen: number;
+   715→  confidence: number;
+   716→  source: string;
+   717→  /** Running score after this spin (+1 for WIN, -1 for MISS) */
+   718→  score?: number;
+   719→  /** Score delta for this spin (+1 or -1) */
+   720→  scoreDelta?: number;
+   721→  /** RED/BLACK edition fields */
+   722→  predictedColor?: string;
+   723→  actualColor?: string;
+   724→  betAction?: string;
+   725→}
+   726→
+   727→export async function savePredictionHistoryEntry(
+   728→  entry: PredictionHistoryEntry,
+   729→  sessionId: string = 'default',
+   730→): Promise<void> {
+   731→  try {
+   732→    const safeConfidence = Number.isFinite(entry.confidence as number) ? (entry.confidence as number) : 0.5;
+   733→    const safeActualDozen = Number.isFinite(entry.actualDozen as number) ? (entry.actualDozen as number) : 0;
+   734→    const safeTriggerNumber = Number.isFinite(entry.triggerNumber as number) ? (entry.triggerNumber as number) : 0;
+   735→    const safeTotalNumber = Number.isFinite(entry.totalNumber as number) ? (entry.totalNumber as number) : 0;
+   736→
+   737→    // UPSERT by (sessionId, uniqueId) — prevents duplicate entries when the
+   738→    // same spin's background processing runs more than once (race condition safety net).
+   739→    await db.predictionHistory.upsert({
+   740→      where: { sessionId_uniqueId: { sessionId, uniqueId: entry.uniqueId } },
+   741→      update: {
+   742→        result: entry.result || 'MISS',
+   743→        triggerNumber: safeTriggerNumber,
+   744→        totalNumber: safeTotalNumber,
+   745→        isWin: entry.isWin ?? false,
+   746→        explanation: entry.explanation || '',
+   747→        system1Result: entry.system1Result || 'N/A',
+   748→        system2Result: entry.system2Result || 'N/A',
+   749→        system3Result: entry.system3Result || 'N/A',
+   750→        combinedResult: entry.combinedResult || 'wait',
+   751→        patternType: entry.patternType || 'wait',
+   752→        system1Win: entry.system1Win ?? null,
+   753→        system2Win: entry.system2Win ?? null,
+   754→        system3Win: entry.system3Win ?? null,
+   755→        combinedWin: entry.combinedWin ?? null,
+   756→        predictedDozens: JSON.stringify(entry.predictedDozens || []),
+   757→        actualDozen: safeActualDozen,
+   758→        confidence: safeConfidence,
+   759→        source: entry.source || '',
+   760→        score: entry.score ?? null,
+   761→        scoreDelta: entry.scoreDelta ?? null,
+   762→        predictedColor: entry.predictedColor ?? null,
+   763→        actualColor: entry.actualColor ?? null,
+   764→        betAction: entry.betAction ?? null,
+   765→      },
+   766→      create: {
+   767→        sessionId,
+   768→        uniqueId: entry.uniqueId,
+   769→        result: entry.result || 'MISS',
+   770→        triggerNumber: safeTriggerNumber,
+   771→        totalNumber: safeTotalNumber,
+   772→        isWin: entry.isWin ?? false,
+   773→        explanation: entry.explanation || '',
+   774→        system1Result: entry.system1Result || 'N/A',
+   775→        system2Result: entry.system2Result || 'N/A',
+   776→        system3Result: entry.system3Result || 'N/A',
+   777→        combinedResult: entry.combinedResult || 'wait',
+   778→        patternType: entry.patternType || 'wait',
+   779→        system1Win: entry.system1Win ?? null,
+   780→        system2Win: entry.system2Win ?? null,
+   781→        system3Win: entry.system3Win ?? null,
+   782→        combinedWin: entry.combinedWin ?? null,
+   783→        predictedDozens: JSON.stringify(entry.predictedDozens || []),
+   784→        actualDozen: safeActualDozen,
+   785→        confidence: safeConfidence,
+   786→        source: entry.source || '',
+   787→        score: entry.score ?? null,
+   788→        scoreDelta: entry.scoreDelta ?? null,
+   789→        predictedColor: entry.predictedColor ?? null,
+   790→        actualColor: entry.actualColor ?? null,
+   791→        betAction: entry.betAction ?? null,
+   792→      },
+   793→    });
+   794→  } catch (err) {
+   795→    // Prediction history persistence is non-critical — fail silently
+   796→    console.error('[db-service] savePredictionHistoryEntry error:', err);
+   797→  }
+   798→}
+   799→
+   800→export async function loadPredictionHistory(
+   801→  sessionId: string = 'default',
+   802→  limit: number = 500,
+   803→): Promise<PredictionHistoryEntry[]> {
+   804→  try {
+   805→    // CRITICAL: Filter by sessionId so each session only sees its OWN history.
+   806→    // Without this filter, history from other sessions would mix in and produce
+   807→    // different results between getState and loadHistory.
+   808→    const rows = await db.predictionHistory.findMany({
+   809→      where: { sessionId },
+   810→      orderBy: { createdAt: 'asc' },
+   811→      take: limit,
+   812→    });
+   813→    if (!rows || rows.length === 0) return [];
+   814→
+   815→    return rows.map(r => ({
+   816→      uniqueId: r.uniqueId,
+   817→      result: r.result,
+   818→      triggerNumber: r.triggerNumber,
+   819→      totalNumber: r.totalNumber,
+   820→      isWin: r.isWin,
+   821→      explanation: r.explanation,
+   822→      system1Result: r.system1Result,
+   823→      system2Result: r.system2Result,
+   824→      system3Result: r.system3Result,
+   825→      combinedResult: r.combinedResult,
+   826→      patternType: r.patternType,
+   827→      system1Win: r.system1Win ?? undefined,
+   828→      system2Win: r.system2Win ?? undefined,
+   829→      system3Win: r.system3Win ?? undefined,
+   830→      combinedWin: r.combinedWin ?? undefined,
+   831→      predictedDozens: JSON.parse(r.predictedDozens || '[]'),
+   832→      actualDozen: r.actualDozen,
+   833→      confidence: r.confidence,
+   834→      source: r.source,
+   835→      score: r.score ?? undefined,
+   836→      scoreDelta: r.scoreDelta ?? undefined,
+   837→      predictedColor: (r as { predictedColor?: string }).predictedColor ?? undefined,
+   838→      actualColor: (r as { actualColor?: string }).actualColor ?? undefined,
+   839→      betAction: (r as { betAction?: string }).betAction ?? undefined,
+   840→    }));
+   841→  } catch (err) {
+   842→    console.error('[db-service] loadPredictionHistory error:', err);
+   843→    return [];
+   844→  }
+   845→}
+   846→
+   847→export async function getPredictionHistoryCount(_sessionId: string = 'default'): Promise<number> {
+   848→  try {
+   849→    return await db.predictionHistory.count();
+   850→  } catch {
+   851→    return 0;
+   852→  }
+   853→}
+   854→
+   855→export async function ensurePredictionHistoryTable(): Promise<boolean> {
+   856→  // With Prisma + SQLite the table is created via db:push, so it always exists.
+   857→  return true;
+   858→}
+   859→
+   860→// =============================================================================
+   861→// Engine State Persistence — Serialize/Deserialize full engine state
+   862→// =============================================================================
+   863→// When the engine replays spins on startup, it starts with empty learning
+   864→// state (Markov chains, Bayesian priors, pattern memory, etc.), so predictions
+   865→// differ from what was shown live. Persisting the serialized engine state
+   866→// solves this — we restore the full learning state instead of replaying.
+   867→// =============================================================================
+   868→
+   869→const MAX_CHUNK = 900000; // 900KB per chunk (keeps rows manageable)
+   870→
+   871→export async function saveEngineState(engineState: string, spinCount: number, sessionId?: string): Promise<void> {
+   872→  try {
+   873→    // Store spin count
+   874→    await db.engineState.upsert({
+   875→      where: { key: 'engine_state_spin_count' },
+   876→      update: { value: String(spinCount) },
+   877→      create: { key: 'engine_state_spin_count', value: String(spinCount) },
+   878→    });
+   879→
+   880→    // Store WHICH session this engine state belongs to — critical so that
+   881→    // switching sessions doesn't restore another session's learning/history.
+   882→    if (sessionId) {
+   883→      await db.engineState.upsert({
+   884→        where: { key: 'engine_state_session_id' },
+   885→        update: { value: sessionId },
+   886→        create: { key: 'engine_state_session_id', value: sessionId },
+   887→      });
+   888→    }
+   889→
+   890→    if (engineState.length <= MAX_CHUNK) {
+   891→      // Single entry
+   892→      await db.engineState.upsert({
+   893→        where: { key: 'engine_state_main' },
+   894→        update: { value: engineState },
+   895→        create: { key: 'engine_state_main', value: engineState },
+   896→      });
+   897→      // Remove any old chunks
+   898→      await db.engineState.deleteMany({ where: { key: { startsWith: 'engine_state_chunk_' } } });
+   899→      await db.engineState.deleteMany({ where: { key: 'engine_state_chunks' } });
+   900→    } else {
+   901→      // Split into chunks
+   902→      const chunks = Math.ceil(engineState.length / MAX_CHUNK);
+   903→      console.log(`[EngineState] Splitting into ${chunks} chunks (${(engineState.length / 1024 / 1024).toFixed(2)}MB total)`);
+   904→
+   905→      await db.engineState.upsert({
+   906→        where: { key: 'engine_state_chunks' },
+   907→        update: { value: String(chunks) },
+   908→        create: { key: 'engine_state_chunks', value: String(chunks) },
+   909→      });
+   910→      // Remove old single-entry state
+   911→      await db.engineState.deleteMany({ where: { key: 'engine_state_main' } });
+   912→
+   913→      for (let i = 0; i < chunks; i++) {
+   914→        const chunk = engineState.slice(i * MAX_CHUNK, (i + 1) * MAX_CHUNK);
+   915→        await db.engineState.upsert({
+   916→          where: { key: `engine_state_chunk_${i}` },
+   917→          update: { value: chunk },
+   918→          create: { key: `engine_state_chunk_${i}`, value: chunk },
+   919→        });
+   920→      }
+   921→    }
+   922→  } catch (err) {
+   923→    // Engine state persistence is non-critical — fail silently
+   924→    console.error('[db-service] saveEngineState error:', err);
+   925→  }
+   926→}
+   927→
+   928→export async function loadEngineState(): Promise<{ state: string; spinCount: number; sessionId: string | null } | null> {
+   929→  try {
+   930→    const countRow = await db.engineState.findUnique({ where: { key: 'engine_state_spin_count' } });
+   931→    if (!countRow) return null;
+   932→    const spinCount = parseInt(countRow.value, 10) || 0;
+   933→
+   934→    // Read WHICH session this engine state belongs to
+   935→    const sessionRow = await db.engineState.findUnique({ where: { key: 'engine_state_session_id' } });
+   936→    const stateSessionId = sessionRow?.value || null;
+   937→
+   938→    // Check if we have chunks
+   939→    const chunksRow = await db.engineState.findUnique({ where: { key: 'engine_state_chunks' } });
+   940→    let state = '';
+   941→
+   942→    if (chunksRow) {
+   943→      const numChunks = parseInt(chunksRow.value, 10) || 0;
+   944→      for (let i = 0; i < numChunks; i++) {
+   945→        const chunkRow = await db.engineState.findUnique({ where: { key: `engine_state_chunk_${i}` } });
+   946→        if (!chunkRow) {
+   947→          console.error(`[db-service] Failed to load engine state chunk ${i}`);
+   948→          return null;
+   949→        }
+   950→        state += chunkRow.value;
+   951→      }
+   952→    } else {
+   953→      const stateRow = await db.engineState.findUnique({ where: { key: 'engine_state_main' } });
+   954→      if (!stateRow) return null;
+   955→      state = stateRow.value;
+   956→    }
+   957→
+   958→    if (!state) return null;
+   959→    return { state, spinCount, sessionId: stateSessionId };
+   960→  } catch (err) {
+   961→    console.error('[db-service] loadEngineState error:', err);
+   962→    return null;
+   963→  }
+   964→}
+   965→
+   966→// =============================================================================
+   967→// Recent verified predictions — used by XGBoost miss analysis
+   968→// =============================================================================
+   969→
+   970→export async function getRecentVerifiedPredictions(limit: number = 100): Promise<{
+   971→  predictedDozens: string;
+   972→  wasWin: boolean | null;
+   973→  confidence: number;
+   974→  patternType: string;
+   975→}[]> {
+   976→  try {
+   977→    const rows = await db.prediction.findMany({
+   978→      where: { wasWin: { not: null } },
+   979→      orderBy: { createdAt: 'desc' },
+   980→      take: limit,
+   981→      select: { predictedDozens: true, wasWin: true, confidence: true, patternType: true },
+   982→    });
+   983→    return rows.map(r => ({
+   984→      predictedDozens: r.predictedDozens,
+   985→      wasWin: r.wasWin,
+   986→      confidence: r.confidence,
+   987→      patternType: r.patternType,
+   988→    }));
+   989→  } catch {
+   990→    return [];
+   991→  }
+   992→}
+   993→
+   994→// =============================================================================
+   995→// Clear All Data — wipes the database for a truly fresh start
+   996→// =============================================================================
+   997→// The `clear` action in the API route resets the in-memory engine, but without
+   998→// clearing the DB, old spins/predictions/history persist. On the next addSpin,
+   999→// the engine reloads all old spins from the DB, producing a DIFFERENT state
+  1000→// than what the user saw live. This function wipes ALL tables so that after
+  1001→// `clear`, the engine and DB are both truly empty — guaranteeing live ===
+  1002→// refresh consistency.
+  1003→// =============================================================================
+  1004→
+  1005→export async function clearAllData(): Promise<void> {
+  1006→  // Delete in dependency order (children first, then parents)
+  1007→  await db.predictionHistory.deleteMany({});
+  1008→  await db.prediction.deleteMany({});
+  1009→  await db.missPattern.deleteMany({});
+  1010→  await db.patternMemory.deleteMany({});
+  1011→  await db.systemPerformance.deleteMany({});
+  1012→  await db.spin.deleteMany({});
+  1013→  await db.engineState.deleteMany({});
+  1014→  await db.globalStats.deleteMany({});
+  1015→  console.log('[db-service] clearAllData: all tables wiped');
+  1016→}
+  1017→
+  1018→// =============================================================================
+  1019→// Delete Data by Date Range — removes spins (and their related data) that
+  1020→// were created between [startDate, endDate] inclusive. Both bounds are
+  1021→// interpreted as LOCAL day boundaries (startDate = 00:00:00, endDate = 23:59:59).
+  1022→// =============================================================================
+  1023→
+  1024→export interface DateRangeDeleteResult {
+  1025→  spinsDeleted: number;
+  1026→  predictionsDeleted: number;
+  1027→  predictionHistoryDeleted: number;
+  1028→  patternMemoryDeleted: number;
+  1029→  missPatternDeleted: number;
+  1030→  systemPerformanceDeleted: number;
+  1031→}
+  1032→
+  1033→export async function deleteDataByDateRange(
+  1034→  startDate: string,
+  1035→  endDate: string,
+  1036→): Promise<DateRangeDeleteResult> {
+  1037→  // Build inclusive bounds: startDate 00:00:00 → endDate 23:59:59.999
+  1038→  const start = new Date(`${startDate}T00:00:00.000`);
+  1039→  const end = new Date(`${endDate}T23:59:59.999`);
+  1040→
+  1041→  if (isNaN(start.getTime()) || isNaN(end.getTime())) {
+  1042→    throw new Error(`Invalid date range: start="${startDate}", end="${endDate}"`);
+  1043→  }
+  1044→  if (start > end) {
+  1045→    throw new Error(`Start date (${startDate}) must be <= end date (${endDate})`);
+  1046→  }
+  1047→
+  1048→  // 1. Find spins in range — these are the anchor; related tables reference them
+  1049→  const spinsInRange = await db.spin.findMany({
+  1050→    where: { createdAt: { gte: start, lte: end } },
+  1051→    select: { id: true },
+  1052→  });
+  1053→  const spinIds = spinsInRange.map(s => s.id);
+  1054→
+  1055→  // 2. Delete PredictionHistory rows created in range (no FK to Spin, uses createdAt)
+  1056→  const predictionHistoryDeleted = await db.predictionHistory.deleteMany({
+  1057→    where: { createdAt: { gte: start, lte: end } },
+  1058→  }).then(r => r.count).catch(() => 0);
+  1059→
+  1060→  // 3. Delete Predictions linked to the spins in range (by spinId OR verifiedBySpinId)
+  1061→  let predictionsDeleted = 0;
+  1062→  if (spinIds.length > 0) {
+  1063→    predictionsDeleted = await db.prediction.deleteMany({
+  1064→      where: {
+  1065→        OR: [
+  1066→          { spinId: { in: spinIds } },
+  1067→          { verifiedBySpinId: { in: spinIds } },
+  1068→        ],
+  1069→      },
+  1070→    }).then(r => r.count).catch(() => 0);
+  1071→  } else {
+  1072→    // No spins — still delete predictions by createdAt in range
+  1073→    predictionsDeleted = await db.prediction.deleteMany({
+  1074→      where: { createdAt: { gte: start, lte: end } },
+  1075→    }).then(r => r.count).catch(() => 0);
+  1076→  }
+  1077→
+  1078→  // 4. Delete PatternMemory / MissPattern / SystemPerformance by lastSeenAt/createdAt in range
+  1079→  const patternMemoryDeleted = await db.patternMemory.deleteMany({
+  1080→    where: { OR: [{ lastSeenAt: { gte: start, lte: end } }, { createdAt: { gte: start, lte: end } }] },
+  1081→  }).then(r => r.count).catch(() => 0);
+  1082→
+  1083→  const missPatternDeleted = await db.missPattern.deleteMany({
+  1084→    where: { OR: [{ lastOccurredAt: { gte: start, lte: end } }, { createdAt: { gte: start, lte: end } }] },
+  1085→  }).then(r => r.count).catch(() => 0);
+  1086→
+  1087→  const systemPerformanceDeleted = await db.systemPerformance.deleteMany({
+  1088→    where: { lastUpdatedAt: { gte: start, lte: end } },
+  1089→  }).then(r => r.count).catch(() => 0);
+  1090→
+  1091→  // 5. Finally delete the spins themselves
+  1092→  const spinsDeleted = await db.spin.deleteMany({
+  1093→    where: { id: { in: spinIds } },
+  1094→  }).then(r => r.count).catch(() => 0);
+  1095→
+  1096→  // 6. Clear serialized engine state — it's now stale because spins were removed.
+  1097→  // The engine will replay remaining spins fresh on next load.
+  1098→  await db.engineState.deleteMany({}).catch(() => {});
+  1099→
+  1100→  console.log(`[db-service] deleteDataByDateRange(${startDate} → ${endDate}): spins=${spinsDeleted}, predictions=${predictionsDeleted}, history=${predictionHistoryDeleted}, patterns=${patternMemoryDeleted}, misses=${missPatternDeleted}, sysPerf=${systemPerformanceDeleted}`);
+  1101→
+  1102→  return {
+  1103→    spinsDeleted,
+  1104→    predictionsDeleted,
+  1105→    predictionHistoryDeleted,
+  1106→    patternMemoryDeleted,
+  1107→    missPatternDeleted,
+  1108→    systemPerformanceDeleted,
+  1109→  };
+  1110→}
+  1111→
+  1112→// =============================================================================
+  1113→// SESSION MANAGEMENT
+  1114→// =============================================================================
+  1115→// List, delete, export, import sessions. Each session is identified by its
+  1116→// sessionId (stored on Spin + PredictionHistory rows).
+  1117→
+  1118→export interface SessionInfo {
+  1119→  sessionId: string;
+  1120→  createdAt: Date;
+  1121→  lastActive: Date;
+  1122→  spinCount: number;
+  1123→  winCount: number;
+  1124→  lossCount: number;
+  1125→  firstNumber: number | null;
+  1126→  lastNumber: number | null;
+  1127→}
+  1128→
+  1129→/** List all sessions with metadata, newest first. */
+  1130→export async function listSessions(): Promise<SessionInfo[]> {
+  1131→  try {
+  1132→    // Get all spins grouped by sessionId
+  1133→    const spins = await db.spin.findMany({
+  1134→      select: { sessionId: true, number: true, createdAt: true },
+  1135→      orderBy: { createdAt: 'asc' },
+  1136→    });
+  1137→    if (spins.length === 0) return [];
+  1138→
+  1139→    // Group by sessionId
+  1140→    const map = new Map<string, { createdAt: Date; lastActive: Date; spinCount: number; firstNumber: number | null; lastNumber: number | null }>();
+  1141→    for (const s of spins) {
+  1142→      const existing = map.get(s.sessionId);
+  1143→      if (existing) {
+  1144→        existing.spinCount++;
+  1145→        existing.lastActive = s.createdAt;
+  1146→        existing.lastNumber = s.number;
+  1147→      } else {
+  1148→        map.set(s.sessionId, {
+  1149→          createdAt: s.createdAt,
+  1150→          lastActive: s.createdAt,
+  1151→          spinCount: 1,
+  1152→          firstNumber: s.number,
+  1153→          lastNumber: s.number,
+  1154→        });
+  1155→      }
+  1156→    }
+  1157→
+  1158→    // Get win/loss counts from PredictionHistory per session
+  1159→    const history = await db.predictionHistory.findMany({
+  1160→      select: { sessionId: true, isWin: true },
+  1161→    });
+  1162→    const winMap = new Map<string, { wins: number; losses: number }>();
+  1163→    for (const h of history) {
+  1164→      const ex = winMap.get(h.sessionId) || { wins: 0, losses: 0 };
+  1165→      if (h.isWin) ex.wins++; else ex.losses++;
+  1166→      winMap.set(h.sessionId, ex);
+  1167→    }
+  1168→
+  1169→    // Build result array
+  1170→    const result: SessionInfo[] = [];
+  1171→    for (const [sessionId, info] of map.entries()) {
+  1172→      const wl = winMap.get(sessionId) || { wins: 0, losses: 0 };
+  1173→      result.push({
+  1174→        sessionId,
+  1175→        createdAt: info.createdAt,
+  1176→        lastActive: info.lastActive,
+  1177→        spinCount: info.spinCount,
+  1178→        winCount: wl.wins,
+  1179→        lossCount: wl.losses,
+  1180→        firstNumber: info.firstNumber,
+  1181→        lastNumber: info.lastNumber,
+  1182→      });
+  1183→    }
+  1184→
+  1185→    // Sort newest first by lastActive
+  1186→    result.sort((a, b) => b.lastActive.getTime() - a.lastActive.getTime());
+  1187→    return result;
+  1188→  } catch (error) {
+  1189→    console.error('[db-service] listSessions error:', error);
+  1190→    return [];
+  1191→  }
+  1192→}
+  1193→
+  1194→/** Delete a session and all its data (spins, predictions, history). */
+  1195→export async function deleteSession(sessionId: string): Promise<{ spinsDeleted: number; predictionsDeleted: number; historyDeleted: number }> {
+  1196→  try {
+  1197→    // Find spin IDs for this session
+  1198→    const spins = await db.spin.findMany({ where: { sessionId }, select: { id: true } });
+  1199→    const spinIds = spins.map(s => s.id);
+  1200→
+  1201→    const historyDeleted = await db.predictionHistory.deleteMany({ where: { sessionId } }).then(r => r.count).catch(() => 0);
+  1202→    const predictionsDeleted = await db.prediction.deleteMany({
+  1203→      where: { OR: [{ spinId: { in: spinIds } }, { verifiedBySpinId: { in: spinIds } }] },
+  1204→    }).then(r => r.count).catch(() => 0);
+  1205→    const spinsDeleted = await db.spin.deleteMany({ where: { sessionId } }).then(r => r.count).catch(() => 0);
+  1206→
+  1207→    // Clear stale engine state
+  1208→    await db.engineState.deleteMany({}).catch(() => {});
+  1209→
+  1210→    console.log(`[db-service] deleteSession(${sessionId}): spins=${spinsDeleted}, predictions=${predictionsDeleted}, history=${historyDeleted}`);
+  1211→    return { spinsDeleted, predictionsDeleted, historyDeleted };
+  1212→  } catch (error) {
+  1213→    console.error('[db-service] deleteSession error:', error);
+  1214→    return { spinsDeleted: 0, predictionsDeleted: 0, historyDeleted: 0 };
+  1215→  }
+  1216→}
+  1217→
+  1218→/** Export a session's full data as JSON (spins + history + metadata). */
+  1219→export async function exportSession(sessionId: string): Promise<{
+  1220→  sessionId: string;
+  1221→  exportedAt: string;
+  1222→  spins: { number: number; dozen: number; createdAt: string }[];
+  1223→  history: { uniqueId: number; result: string; triggerNumber: number; totalNumber: number; isWin: boolean; createdAt: string }[];
+  1224→} | null> {
+  1225→  try {
+  1226→    const spins = await db.spin.findMany({
+  1227→      where: { sessionId },
+  1228→      orderBy: { createdAt: 'asc' },
+  1229→      select: { number: true, dozen: true, createdAt: true },
+  1230→    });
+  1231→    if (spins.length === 0) return null;
+  1232→
+  1233→    const history = await db.predictionHistory.findMany({
+  1234→      where: { sessionId },
+  1235→      orderBy: { createdAt: 'asc' },
+  1236→      select: { uniqueId: true, result: true, triggerNumber: true, totalNumber: true, isWin: true, createdAt: true },
+  1237→    });
+  1238→
+  1239→    return {
+  1240→      sessionId,
+  1241→      exportedAt: new Date().toISOString(),
+  1242→      spins: spins.map(s => ({ number: s.number, dozen: s.dozen, createdAt: s.createdAt.toISOString() })),
+  1243→      history: history.map(h => ({ uniqueId: h.uniqueId, result: h.result, triggerNumber: h.triggerNumber, totalNumber: h.totalNumber, isWin: h.isWin, createdAt: h.createdAt.toISOString() })),
+  1244→    };
+  1245→  } catch (error) {
+  1246→    console.error('[db-service] exportSession error:', error);
+  1247→    return null;
+  1248→  }
+  1249→}
+  1250→
+  1251→/** Import spins into a session (used by session import). Returns count imported. */
+  1252→export async function importSessionData(sessionId: string, spins: { number: number; dozen?: number; createdAt?: string }[]): Promise<number> {
+  1253→  try {
+  1254→    let imported = 0;
+  1255→    for (const s of spins) {
+  1256→      const num = s.number;
+  1257→      if (typeof num !== 'number' || num < 0 || num > 36) continue;
+  1258→      const computedDozen = (s as { dozen?: number }).dozen ?? Math.floor(num / 12) + 1; // compute if missing
+  1259→      const createdAt = s.createdAt ? new Date(s.createdAt) : new Date(Date.now() + imported); // preserve order
+  1260→      await db.spin.create({
+  1261→        data: { number: num, dozen: computedDozen, sessionId, createdAt },
+  1262→      });
+  1263→      imported++;
+  1264→    }
+  1265→    // Clear stale engine state so the imported spins get replayed
+  1266→    await db.engineState.deleteMany({}).catch(() => {});
+  1267→    console.log(`[db-service] importSessionData(${sessionId}): ${imported} spins imported`);
+  1268→    return imported;
+  1269→  } catch (error) {
+  1270→    console.error('[db-service] importSessionData error:', error);
+  1271→    return 0;
+  1272→  }
+  1273→}
+  1274→
+  1275→// =============================================================================
+  1276→// SAVED DATE RANGE + DELETE SECRETS (for API-triggered range delete)
+  1277→// =============================================================================
+  1278→// Stored in the Settings table (key/value). Each saved range + secret is a JSON
+  1279→// object kept under keys "saved_range_<id>" and "delete_secret_<secret>".
+  1280→
+  1281→export interface SavedRange {
+  1282→  id: string;
+  1283→  label: string;
+  1284→  startDate: string; // yyyy-mm-dd
+  1285→  endDate: string;   // yyyy-mm-dd OR 'now' (resolved to current time at delete)
+  1286→  createdAt: string;
+  1287→}
+  1288→
+  1289→export interface DeleteSecret {
+  1290→  secret: string;
+  1291→  rangeId: string | null; // null = delete ALL data (unlimited)
+  1292→  label: string;
+  1293→  createdAt: string;
+  1294→  expiresAt: string | null; // null = never expires
+  1295→  uses: number;
+  1296→  lastUsedAt: string | null;
+  1297→}
+  1298→
+  1299→/** Save a date range (persists across refreshes). */
+  1300→export async function saveDateRange(label: string, startDate: string, endDate: string): Promise<SavedRange> {
+  1301→  const id = `range_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  1302→  const range: SavedRange = { id, label, startDate, endDate, createdAt: new Date().toISOString() };
+  1303→  await db.settings.upsert({
+  1304→    where: { key: `saved_range_${id}` },
+  1305→    update: { value: JSON.stringify(range) },
+  1306→    create: { key: `saved_range_${id}`, value: JSON.stringify(range) },
+  1307→  });
+  1308→  return range;
+  1309→}
+  1310→
+  1311→/** List all saved date ranges. */
+  1312→export async function listSavedRanges(): Promise<SavedRange[]> {
+  1313→  const rows = await db.settings.findMany({ where: { key: { startsWith: 'saved_range_' } } });
+  1314→  return rows.map(r => {
+  1315→    try { return JSON.parse(r.value) as SavedRange; } catch { return null; }
+  1316→  }).filter(Boolean) as SavedRange[];
+  1317→}
+  1318→
+  1319→/** Delete a saved date range. */
+  1320→export async function deleteSavedRange(id: string): Promise<void> {
+  1321→  await db.settings.deleteMany({ where: { key: `saved_range_${id}` } });
+  1322→  // Also delete any secrets pointing to this range
+  1323→  const secrets = await db.settings.findMany({ where: { key: { startsWith: 'delete_secret_' } } });
+  1324→  for (const s of secrets) {
+  1325→    try {
+  1326→      const parsed = JSON.parse(s.value) as DeleteSecret;
+  1327→      if (parsed.rangeId === id) {
+  1328→        await db.settings.deleteMany({ where: { key: s.key } });
+  1329→      }
+  1330→    } catch { /* ignore */ }
+  1331→  }
+  1332→}
+  1333→
+  1334→/** Generate a delete secret. rangeId=null means "delete ALL data" (unlimited). */
+  1335→export async function generateDeleteSecret(opts: { label: string; rangeId: string | null; expiresAt: string | null }): Promise<DeleteSecret> {
+  1336→  const secret = `del_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 20)}`;
+  1337→  const ds: DeleteSecret = {
+  1338→    secret,
+  1339→    rangeId: opts.rangeId,
+  1340→    label: opts.label,
+  1341→    createdAt: new Date().toISOString(),
+  1342→    expiresAt: opts.expiresAt,
+  1343→    uses: 0,
+  1344→    lastUsedAt: null,
+  1345→  };
+  1346→  await db.settings.upsert({
+  1347→    where: { key: `delete_secret_${secret}` },
+  1348→    update: { value: JSON.stringify(ds) },
+  1349→    create: { key: `delete_secret_${secret}`, value: JSON.stringify(ds) },
+  1350→  });
+  1351→  return ds;
+  1352→}
+  1353→
+  1354→/** List all delete secrets. */
+  1355→export async function listDeleteSecrets(): Promise<DeleteSecret[]> {
+  1356→  const rows = await db.settings.findMany({ where: { key: { startsWith: 'delete_secret_' } } });
+  1357→  return rows.map(r => {
+  1358→    try { return JSON.parse(r.value) as DeleteSecret; } catch { return null; }
+  1359→  }).filter(Boolean) as DeleteSecret[];
+  1360→}
+  1361→
+  1362→/** Validate a secret and return its config (or null if invalid/expired). */
+  1363→export async function validateDeleteSecret(secret: string): Promise<DeleteSecret | null> {
+  1364→  const row = await db.settings.findUnique({ where: { key: `delete_secret_${secret}` } });
+  1365→  if (!row) return null;
+  1366→  let ds: DeleteSecret;
+  1367→  try { ds = JSON.parse(row.value) as DeleteSecret; } catch { return null; }
+  1368→  // Check expiry
+  1369→  if (ds.expiresAt && new Date(ds.expiresAt) < new Date()) return null;
+  1370→  return ds;
+  1371→}
+  1372→
+  1373→/** Mark a secret as used (increment counter). */
+  1374→export async function markSecretUsed(secret: string): Promise<void> {
+  1375→  const row = await db.settings.findUnique({ where: { key: `delete_secret_${secret}` } });
+  1376→  if (!row) return;
+  1377→  try {
+  1378→    const ds = JSON.parse(row.value) as DeleteSecret;
+  1379→    ds.uses = (ds.uses || 0) + 1;
+  1380→    ds.lastUsedAt = new Date().toISOString();
+  1381→    await db.settings.update({ where: { key: row.key }, data: { value: JSON.stringify(ds) } });
+  1382→  } catch { /* ignore */ }
+  1383→}
+  1384→
+  1385→/** Delete a secret. */
+  1386→export async function deleteDeleteSecret(secret: string): Promise<void> {
+  1387→  await db.settings.deleteMany({ where: { key: `delete_secret_${secret}` } });
+  1388→}
+  1389→
